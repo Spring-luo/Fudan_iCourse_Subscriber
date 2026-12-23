@@ -98,14 +98,15 @@ def resolve(source, target):
     return dict(rows[0])
 
 
-def stage_lecture(source, dest, row):
+def stage_lecture(source, dest, row, *, reset=True):
     from src.data.database import Database
     db = Database(str(dest))
     db.upsert_course(row["course_id"], row["course_title"], row["teacher"])
     columns = [r[1] for r in db.conn.execute("PRAGMA table_info(lectures)")]
     values = {c: row.get(c) for c in columns}
-    values.update(transcript=None, summary=None, processed_at=None,
-                  error_msg=None, error_stage=None, error_count=0)
+    if reset:
+        values.update(transcript=None, summary=None, processed_at=None,
+                      error_msg=None, error_stage=None, error_count=0)
     with db.conn:
         db.conn.execute(
             f"INSERT INTO lectures ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
@@ -119,6 +120,21 @@ def stage_lecture(source, dest, row):
                 [page[c] for c in ppt_columns],
             )
     return db
+
+
+def completed_receipt(connection, row, index):
+    """Resume this one-time batch only from an explicitly published ASR receipt."""
+    entry = connection.execute("SELECT value FROM meta WHERE key=?",
+                               ("recording_replay:" + row["sub_id"],)).fetchone()
+    if not entry:
+        return None
+    result = json.loads(entry[0])
+    if (result.get("source") == "recording_asr" and result.get("status") == "success"
+            and result.get("target_index") == index and result.get("sub_id") == row["sub_id"]
+            and row.get("transcript", "").startswith(SOURCE_NOTICE)
+            and row.get("summary") and row.get("processed_at") == result.get("processed_at")):
+        return result
+    return None
 
 
 def replay(index, snapshot, output):
@@ -137,9 +153,17 @@ def replay(index, snapshot, output):
             result["sub_id"] = row["sub_id"]
             result["previous_transcript_chars"] = len(row.get("transcript") or "")
             result["previous_summary_chars"] = len(row.get("summary") or "")
+            receipt = completed_receipt(original, row, index)
+            if receipt is not None:
+                db = stage_lecture(original, stage_path, row, reset=False)
+                db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                encode(stage_path, output / "encrypted")
+                result.update(receipt, reused_recording=True)
+                print(f"[Replay] REUSED completed recording index={index}, sub_id={row['sub_id']}")
+                return 0
             db = stage_lecture(original, stage_path, row)
 
-        from main import login_with_retry
+        from main import login_with_retry, _check_session
         from src.api.icourse import ICourseClient
         from src.ai.summarizer import Summarizer
         from src.ai.transcriber import Transcriber
@@ -148,11 +172,13 @@ def replay(index, snapshot, output):
         from src.runtime.scheduler import Scheduler
 
         reporter = Reporter()
-        client = ICourseClient(login_with_retry())
         transcriber = Transcriber()
         scheduler = Scheduler(reporter)
+        client = ICourseClient(login_with_retry())
+        _check_session(client)
         runner = LectureRunner(client, db, scheduler, transcriber, Summarizer(),
                                reporter, recording_only=True)
+        runner.prefetch_first(row["course_id"], row["sub_id"])
         summary = runner.run(row["course_id"], row["course_title"], row)
         updated = db.get_lecture(row["sub_id"])
         if not summary or not updated.get("transcript") or not transcriber._last_segments:

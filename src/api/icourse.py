@@ -434,17 +434,31 @@ class ICourseClient:
 
         return data.get("data", {})
 
+    def _playback_json(self, url: str, params: dict) -> dict:
+        """Retry transient HTML responses without logging their body or cookies."""
+        for attempt in range(3):
+            response = self.vpn.get(url, params=params)
+            response.raise_for_status()
+            try:
+                result = response.json()
+                if isinstance(result, dict):
+                    return result
+            except ValueError:
+                pass
+            print(f"    Playback metadata was not JSON (attempt {attempt + 1}/3)")
+            if attempt < 2:
+                time.sleep(2)
+        raise RuntimeError("PlaybackMetadataUnavailable")
+
     def get_sub_info(self, course_id: str, sub_id: str) -> dict:
         """Return lecture info only when the normal playback gate succeeds."""
         url = (
             f"{self.base_url}"
             f"/courseapi/v3/portal-home-setting/get-sub-info"
         )
-        resp = self.vpn.get(url, params={
+        data = self._playback_json(url, params={
             "course_id": course_id, "sub_id": sub_id
         })
-        resp.raise_for_status()
-        data = resp.json()
         payload = data.get("data") or {}
 
         if data.get("code") != 0:
@@ -462,13 +476,11 @@ class ICourseClient:
             print(f"    Playback unavailable for {sub_id}: {type(e).__name__}")
             return None
 
-        response = self.vpn.get(
+        payload = self._playback_json(
             f"{self.base_url}/courseapi/v2/course-live/search-live-course-list",
             params={"all": 1, "course_id": course_id, "sub_id": sub_id,
                     "with_sub_data": 1, "with_room_data": 1, "show_all": 1},
         )
-        response.raise_for_status()
-        payload = response.json()
         if payload.get("code") != 0:
             return None
         matches = [row for row in (payload.get("list") or [])

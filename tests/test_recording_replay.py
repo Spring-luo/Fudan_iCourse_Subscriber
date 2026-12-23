@@ -43,6 +43,24 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.client.get_video_url("1", "2"), self.primary)
         self.client.sign_video_url.assert_not_called()
 
+    def test_transient_non_json_is_retried_before_selecting_main(self):
+        self.setup_open()
+        original = list(self.vpn.get.side_effect)
+        transient = self.response({})
+        transient.json.side_effect = ValueError("HTML gateway response")
+        self.vpn.get.side_effect = [transient, *original]
+        with patch("src.api.icourse.time.sleep"):
+            self.assertEqual(self.client.get_video_url("1", "2"), self.primary)
+        self.assertEqual(self.vpn.get.call_count, 3)
+
+    def test_persistent_non_json_stops_after_three_attempts(self):
+        transient = self.response({})
+        transient.json.side_effect = ValueError("HTML gateway response")
+        self.vpn.get.return_value = transient
+        with patch("src.api.icourse.time.sleep"):
+            self.assertIsNone(self.client.get_video_url("1", "2"))
+        self.assertEqual(self.vpn.get.call_count, 3)
+
     def test_watch_denial_stops_all_fallbacks(self):
         self.setup_open(watch=False)
         self.assertIsNone(self.client.get_video_url("1", "2"))
@@ -102,6 +120,19 @@ class ReplayDataTests(unittest.TestCase):
         self.assertIsNone(self.stage.get_lecture("2")["summary"])
         self.assertEqual(self.source.get_lecture("2")["transcript"], "original")
         self.assertEqual(self.source.get_lecture("2")["summary"], "old summary")
+
+    def test_plain_cached_transcript_is_not_a_completed_recording_receipt(self):
+        self.assertIsNone(replay.completed_receipt(self.source.conn, self.row, 0))
+
+    def test_resume_requires_the_published_recording_marker_and_matching_index(self):
+        self.finish_stage()
+        row = replay.resolve(self.stage.conn, self.target)
+        receipt = {**self.result, "processed_at": row["processed_at"]}
+        with self.stage.conn:
+            self.stage.conn.execute("INSERT INTO meta(key,value) VALUES (?,?)",
+                ("recording_replay:2", json.dumps(receipt)))
+        self.assertEqual(replay.completed_receipt(self.stage.conn, row, 0), receipt)
+        self.assertIsNone(replay.completed_receipt(self.stage.conn, row, 1))
 
     def test_success_updates_only_target_and_preserves_email_history(self):
         self.finish_stage()
