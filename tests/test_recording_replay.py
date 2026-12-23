@@ -191,6 +191,7 @@ class PublicationTests(unittest.TestCase):
                 paths = command("ls-tree", "-r", "--name-only", commit).decode()
                 self.assertIn("data/shards/new.enc", paths)
                 self.assertNotIn("data/shards/old.enc", paths)
+                (encrypted / "icourse-index.enc").write_bytes(b"different stale update")
                 with self.assertRaises(subprocess.CalledProcessError):
                     replay.commit_state(encrypted, parent)
                 remote = command("ls-remote", "origin", "refs/heads/data").decode()

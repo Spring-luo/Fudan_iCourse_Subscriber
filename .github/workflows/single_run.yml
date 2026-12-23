@@ -320,8 +320,6 @@ jobs:
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
-          StuId: ${{ secrets.STUID }}
-          UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           USE_OFFICIAL_TRANSCRIPT: "0"
           OFFICIAL_TRANSCRIPT_COURSE_IDS: ""
@@ -331,6 +329,7 @@ jobs:
           SECRETS_CONTEXT: ${{ toJSON(secrets) }}
           TARGET_INDEX: ${{ matrix.index }}
         run: |
+          export StuId="$STUID" UISPsw="$UISPSW"
           eval "$(python scripts/provider_env.py)"
           unset SECRETS_CONTEXT
           python -u scripts/replay_transcripts.py replay --index "$TARGET_INDEX" --snapshot snapshot --output replay-output
