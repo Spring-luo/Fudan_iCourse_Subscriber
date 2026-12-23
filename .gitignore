@@ -1,4 +1,10 @@
 __pycache__/
+.venv/
+work/
+snapshot/
+replay-output/
+artifacts/
+report/
 *.pyc
 .env
 data/*

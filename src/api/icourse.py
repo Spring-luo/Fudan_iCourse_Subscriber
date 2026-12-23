@@ -6,6 +6,7 @@ and video downloads through WebVPN.
 """
 
 import hashlib
+import json
 import os
 import re
 import time
@@ -434,17 +435,7 @@ class ICourseClient:
         return data.get("data", {})
 
     def get_sub_info(self, course_id: str, sub_id: str) -> dict:
-        """Get lecture info including video URLs and timestamp.
-
-        Returns the data payload from the API.
-
-        Non-zero API codes that still ship a populated data payload
-        (notably 7001 "视频未到开放时间", the school's 24h pre-release
-        review gate) are returned as partial data so the caller can
-        extract the video URL from nested content.playback.url — the
-        gate scrubs top-level video_list/playurl but not the nested
-        URL.  Only raises on HTTP failure or an entirely empty payload.
-        """
+        """Return lecture info only when the normal playback gate succeeds."""
         url = (
             f"{self.base_url}"
             f"/courseapi/v3/portal-home-setting/get-sub-info"
@@ -456,7 +447,7 @@ class ICourseClient:
         data = resp.json()
         payload = data.get("data") or {}
 
-        if data.get("code") != 0 and not payload:
+        if data.get("code") != 0:
             raise RuntimeError(
                 f"API error for sub-info {sub_id}: {data.get('msg')}"
             )
@@ -464,28 +455,41 @@ class ICourseClient:
         return payload
 
     def get_video_url(self, course_id: str, sub_id: str) -> str | None:
-        """Get a signed MP4 video URL for a specific lecture.
-
-        Cascades through URL sources, most- to least-preferred:
-          1. info.video_list[*].preview_url     — healthy lecture
-          2. info.playurl[*]                    — healthy alternate
-          3. info.content.playback.url          — review-gated (no extra call)
-          4. get-sub-detail content.playback.url — last resort
-
-        Sources 3 and 4 cover the school's pre-release review gate
-        (sub-info code 7001 "视频未到开放时间"), which scrubs top-level
-        video_list/playurl but leaves the URL in nested fields.  The
-        CDN itself does not enforce the gate, so a signed URL from
-        either source downloads successfully.
-
-        Returns the signed video URL string, or None if no source yields one.
-        """
+        """Prefer the authorized main replay, which carries the lecture audio."""
         try:
             info = self.get_sub_info(course_id, sub_id)
         except Exception as e:
-            print(f"    sub-info unavailable for {sub_id} "
-                  f"({type(e).__name__}); falling back to sub-detail")
-            info = {}
+            print(f"    Playback unavailable for {sub_id}: {type(e).__name__}")
+            return None
+
+        response = self.vpn.get(
+            f"{self.base_url}/courseapi/v2/course-live/search-live-course-list",
+            params={"all": 1, "course_id": course_id, "sub_id": sub_id,
+                    "with_sub_data": 1, "with_room_data": 1, "show_all": 1},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("code") != 0:
+            return None
+        matches = [row for row in (payload.get("list") or [])
+                   if isinstance(row, dict)
+                   and str(row.get("sub_id")) == str(sub_id)
+                   and str(row.get("course_id") or row.get("id")) == str(course_id)]
+        if len(matches) != 1 or matches[0].get("can_watch") is not True:
+            return None
+        content = matches[0].get("sub_content") or {}
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                content = {}
+        replay = content.get("save_playback") if isinstance(content, dict) else None
+        primary = replay.get("contents") if isinstance(replay, dict) else None
+        if isinstance(primary, str):
+            parsed = urlparse(primary)
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                # Keep the URL and its server-issued authorization query intact.
+                return primary
 
         # Get server timestamp for signing
         now = info.get("now")
@@ -516,32 +520,8 @@ class ICourseClient:
                         base_url = v
                         break
 
-        # Review-gate fallback: nested content.playback.url is preserved
-        # even when code == 7001 scrubs the top-level fields above.
         if not base_url:
-            playback = (info.get("content") or {}).get("playback") or {}
-            nested = playback.get("url")
-            if isinstance(nested, str) and nested.endswith(".mp4"):
-                base_url = nested
-                if not now:
-                    content_now = (info.get("content") or {}).get("now")
-                    if isinstance(content_now, (int, str)):
-                        now = int(content_now)
-
-        # Last resort: hit get-sub-detail (gate-free) directly.
-        if not base_url:
-            try:
-                detail = self.get_sub_detail(course_id, sub_id)
-                content = detail.get("content", {})
-                playback = content.get("playback", {})
-                if playback and playback.get("url"):
-                    base_url = playback["url"]
-            except Exception:
-                pass
-
-        if not base_url:
-            print(f"    No video URL found for {sub_id} (tried video_list, "
-                  f"playurl, content.playback, sub_detail)")
+            print(f"    No open recording found for {sub_id}")
             return None
 
         return self.sign_video_url(base_url, now=now)

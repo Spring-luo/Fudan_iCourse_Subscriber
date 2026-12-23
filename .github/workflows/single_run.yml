@@ -3,9 +3,19 @@ name: Single Run
 on:
   workflow_dispatch:
     inputs:
+      replay_official_47:
+        description: "Force recording ASR for the audited 47 subtitle-based lectures"
+        required: false
+        default: false
+        type: boolean
+      restore_check:
+        description: "Restore the daily check after the replay maintenance window"
+        required: false
+        default: false
+        type: boolean
       course_ids:
         description: "Comma-separated course IDs to process (e.g. 30004,30005)"
-        required: true
+        required: false
         type: string
       use_official_transcript:
         description: "Use official subtitles if video audio extraction fails"
@@ -18,6 +28,7 @@ permissions:
 
 jobs:
   run:
+    if: ${{ !inputs.replay_official_47 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -233,3 +244,150 @@ jobs:
           git commit -q -m "chore: update encrypted database (sharded v2)"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
           git push --force origin data
+
+
+  replay-plan:
+    if: inputs.replay_official_47
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: plan
+        run: python scripts/replay_transcripts.py plan
+      - name: Pause daily checks and let earlier writers finish
+        if: inputs.restore_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable check.yml --repo "$GITHUB_REPOSITORY"
+          python -u scripts/replay_transcripts.py wait-checks
+      - name: Preserve encrypted original state
+        run: python scripts/replay_transcripts.py fetch-state --output snapshot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replay-original-state
+          path: snapshot/
+          retention-days: 7
+
+  replay-recording:
+    needs: replay-plan
+    if: inputs.replay_official_47
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.replay-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - id: models
+        uses: actions/cache@v4
+        with:
+          path: |
+            sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+            silero_vad.onnx
+          key: asr-models-sense-voice-2024-07-17
+      - name: Download ASR models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+      - uses: actions/download-artifact@v4
+        with:
+          name: replay-original-state
+          path: snapshot
+      - name: Force fresh recording and regenerate summary
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          USE_OFFICIAL_TRANSCRIPT: "0"
+          OFFICIAL_TRANSCRIPT_COURSE_IDS: ""
+          VIDEO_DOWNLOAD_CONCURRENCY: "1"
+          IMAGE_WORKERS: "4"
+          OCR_MAX_WORKERS: "2"
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+          TARGET_INDEX: ${{ matrix.index }}
+        run: |
+          eval "$(python scripts/provider_env.py)"
+          unset SECRETS_CONTEXT
+          python -u scripts/replay_transcripts.py replay --index "$TARGET_INDEX" --snapshot snapshot --output replay-output
+      - name: Save encrypted result or ASR checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recording-replay-${{ matrix.index }}
+          path: replay-output/
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+
+  replay-publish:
+    needs: [replay-plan, replay-recording]
+    if: always() && inputs.replay_official_47 && needs.replay-plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: public-icourse-replay-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check pycryptodome
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: recording-replay-*
+          path: artifacts
+      - name: Publish successful target results and retain failed originals
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: python scripts/replay_transcripts.py publish --artifacts artifacts --output report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recording-replay-report
+          path: report/
+          retention-days: 7
+          overwrite: true
+
+  replay-restore-check:
+    needs: [replay-plan, replay-recording, replay-publish]
+    if: always() && inputs.replay_official_47 && inputs.restore_check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Restore daily checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable check.yml --repo "$GITHUB_REPOSITORY"

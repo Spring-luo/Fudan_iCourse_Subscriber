@@ -60,13 +60,15 @@ class LectureRunner:
 
     def __init__(self, client: "ICourseClient", db: "Database",
                  scheduler: "Scheduler", transcriber: "Transcriber",
-                 summarizer: "Summarizer", reporter: "Reporter"):
+                 summarizer: "Summarizer", reporter: "Reporter", *,
+                 recording_only: bool = False):
         self._client = client
         self._db = db
         self._scheduler = scheduler
         self._transcriber = transcriber
         self._summarizer = summarizer
         self._reporter = reporter
+        self._recording_only = recording_only
         self._ppt = PPTPipeline(db, scheduler, reporter)
 
     PARTIAL_OFFICIAL_NOTICE = (
@@ -92,7 +94,7 @@ class LectureRunner:
 
         existing = self._db.get_lecture(sub_id)
         # ── Phase A — short-circuit if a summary already exists ─────────
-        if self._has_summary(existing):
+        if not self._recording_only and self._has_summary(existing):
             self._reporter.lecture_skip_v2_done(
                 sub_title, len(existing["summary"])
             )
@@ -204,7 +206,7 @@ class LectureRunner:
     def _needs_audio(self, _course_id: str, sub_id: str) -> bool:
         """Prefetch audio unless a transcript is already stored."""
         existing = self._db.get_lecture(sub_id)
-        return not bool(existing and existing.get("transcript"))
+        return self._recording_only or not bool(existing and existing.get("transcript"))
 
     @staticmethod
     def _official_transcript_usable(segments: list[dict] | None,
@@ -234,7 +236,7 @@ class LectureRunner:
     def _get_transcript(self, existing: dict | None, course_id: str,
                         sub_id: str) -> tuple[Optional[str], Optional[list], bool]:
         """Transcribe video audio first; use official subtitles on failure."""
-        if existing and existing.get("transcript"):
+        if not self._recording_only and existing and existing.get("transcript"):
             self._reporter.info(
                 f"    Transcript exists "
                 f"({len(existing['transcript'])} chars), "
@@ -269,7 +271,7 @@ class LectureRunner:
             return transcript, segments, False
         self._release_audio(sub_id)
 
-        if config.use_official_transcript_for(course_id):
+        if not self._recording_only and config.use_official_transcript_for(course_id):
             official_result = None
             try:
                 official = self._client.get_transcript_segments(sub_id)
